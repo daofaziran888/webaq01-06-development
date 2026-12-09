@@ -13,6 +13,15 @@
           导出{{ meta.name }}清单
         </button>
         <button
+          v-if="meta.key === 'monthly'"
+          class="btn"
+          data-testid="download-official"
+          type="button"
+          @click="downloadOfficial"
+        >
+          下载正式月报
+        </button>
+        <button
           v-if="hasCrossModules"
           class="btn"
           data-testid="toggle-cross"
@@ -66,6 +75,10 @@
       <button class="btn" data-testid="query" type="submit">查询</button>
       <button class="btn ghost" data-testid="reset" type="button" @click="resetFilters">重置条件</button>
     </form>
+
+    <p v-if="meta.key === 'monthly' && officialNote" class="official-note" data-testid="official-note">
+      {{ officialNote }}
+    </p>
 
     <div class="table-scroll"><table class="data-table">
       <thead>
@@ -133,26 +146,13 @@ import {
   listEntries,
   moduleMeta,
   runAction as applyAction,
+  triggerDownload,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
-import { allRows } from '@/data/local-store'
+import { allRows, listRows } from '@/data/local-store'
 
-// 跨模块消费者
-import { getWaterRecordsForStation, getAirRecordsForStation, getNoiseRecordsForStation, getPatrolPathsForStation, getAlertSummaryForStation, getDevicesForStation } from '@/domain/station'
-import { submitWaterWithAlertCheck } from '@/domain/water'
-import { checkNoiseAndAlert } from '@/domain/noise'
-import { checkAirAndAlert } from '@/domain/air'
-import { createAuditForLabReport } from '@/domain/lab'
-import { checkCalibrationAndAlert, updateDeviceOnCalibration } from '@/domain/calibration'
-import { sectionMonitoringSnapshot } from '@/domain/flow'
-import { buildSampleTrace, suggestCalibrationForSample } from '@/domain/transfer'
-import { createHandoverTodoForOverdueDevice } from '@/domain/device'
-import { createHandoverOnAlertConfirm } from '@/domain/alert'
-import { createAuditOnMonthlyConfirm } from '@/domain/monthly'
-import { handoverSummaryForPerson, generateHandoverPatrolReminder } from '@/domain/handover'
-import { rejectAuditAndRevert } from '@/domain/audit'
-import { planktonEcologicalIndicator } from '@/domain/plankton'
-import { sedimentFlowJointTrend } from '@/domain/sediment'
+// 跨模块领域逻辑按需动态加载：列表就绪前不传输这些模块，
+// 动作流转、关联面板、正式月报下载时才取对应领域文件。
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -174,7 +174,7 @@ const hasCrossModules = computed(() => {
 
 const crossModules = ref<Array<{ moduleKey: string; label: string; columns: string[]; rows: EntryRow[] }>>([])
 
-function buildCrossPanelData() {
+async function buildCrossPanelData() {
   crossModules.value = []
   const data = allRows()
 
@@ -182,6 +182,14 @@ function buildCrossPanelData() {
     // 选取第一条已确认站点
     const confirmedStation = rows.value.find((r) => r.status === '已确认')
     if (confirmedStation) {
+      const {
+        getWaterRecordsForStation,
+        getAirRecordsForStation,
+        getNoiseRecordsForStation,
+        getPatrolPathsForStation,
+        getAlertSummaryForStation,
+        getDevicesForStation,
+      } = await import('@/domain/station')
       const code = String(confirmedStation['站点编号'] || '')
       crossModules.value = [
         {
@@ -245,6 +253,7 @@ function buildCrossPanelData() {
   } else if (props.moduleKey === 'flow') {
     const confirmedFlow = rows.value.find((r) => r.status === '已确认')
     if (confirmedFlow) {
+      const { sectionMonitoringSnapshot } = await import('@/domain/flow')
       const section = String(confirmedFlow['断面编号'] || '')
       const snap = sectionMonitoringSnapshot(section)
       crossModules.value = [
@@ -259,6 +268,7 @@ function buildCrossPanelData() {
   } else if (props.moduleKey === 'transfer') {
     const confirmedTransfer = rows.value.find((r) => r.status === '已确认')
     if (confirmedTransfer) {
+      const { buildSampleTrace } = await import('@/domain/transfer')
       const sampleCode = String(confirmedTransfer['样品编号'] || '')
       const trace = buildSampleTrace(sampleCode)
       crossModules.value = [
@@ -273,6 +283,7 @@ function buildCrossPanelData() {
   } else if (props.moduleKey === 'handover') {
     const handover = rows.value[rows.value.length - 1]
     if (handover) {
+      const { handoverSummaryForPerson } = await import('@/domain/handover')
       const person = String(handover['交班人员'] || '')
       const summary = handoverSummaryForPerson(person)
       crossModules.value = [
@@ -316,6 +327,45 @@ async function exportRows() {
   }
 }
 
+// 当期正式月报：按查询条件里的统计月份+流域名称定位，只下载审核通过的版本
+const officialNote = ref('')
+
+async function refreshOfficialNote() {
+  if (props.moduleKey !== 'monthly') return
+  const month = filters.value['统计月份']?.trim() ?? ''
+  const basin = filters.value['流域名称']?.trim() ?? ''
+  if (!month || !basin) {
+    officialNote.value = ''
+    return
+  }
+  const { officialMonthlyReport } = await import('@/domain/monthly')
+  const result = officialMonthlyReport(basin, month)
+  officialNote.value = result.deliverable ? result.summary ?? '' : result.reason ?? ''
+}
+
+async function downloadOfficial() {
+  errorMessage.value = ''
+  sideEffectNote.value = ''
+  const month = filters.value['统计月份']?.trim() ?? ''
+  const basin = filters.value['流域名称']?.trim() ?? ''
+  try {
+    if (!month || !basin) {
+      throw new Error('请先在查询条件中填写统计月份和流域名称，再下载当期正式月报')
+    }
+    const { officialMonthlyReport, buildOfficialMonthlyCsv } = await import('@/domain/monthly')
+    const result = officialMonthlyReport(basin, month)
+    if (!result.deliverable) {
+      throw new Error(result.reason || '暂不可交付')
+    }
+    const { filename, content } = buildOfficialMonthlyCsv(result)
+    triggerDownload(filename, content)
+    sideEffectNote.value = `已下载当期正式月报 ${filename}`
+    await refreshOfficialNote()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '正式月报下载失败'
+  }
+}
+
 function openCreate() {
   createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
   errorMessage.value = ''
@@ -345,39 +395,45 @@ async function runActionWithSideEffect(action: string, row: EntryRow) {
     if (!result.ok) throw new Error(result.message)
 
     // 执行跨模块副作用
-    const note = applyCrossModuleSideEffect(action, row)
+    const note = await applyCrossModuleSideEffect(action, row)
     if (note) sideEffectNote.value = note
 
     await reload()
-    if (showCrossPanel.value) buildCrossPanelData()
+    if (showCrossPanel.value) void buildCrossPanelData()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
   }
 }
 
-function applyCrossModuleSideEffect(action: string, row: EntryRow): string {
+async function applyCrossModuleSideEffect(action: string, row: EntryRow): Promise<string> {
   const notes: string[] = []
+  // 动作落库后的最新行：审核、交班类副作用需要确认后的状态
+  const fresh = (): EntryRow => listRows(props.moduleKey).find((r) => Number(r.id) === Number(row.id)) ?? row
 
-  // 水质记录提交确认 → 触发超标报警检查
+  // 水质记录提交确认 → 触发超标报警检查（按送审前的草稿记录判定）
   if (props.moduleKey === 'water' && action === '提交确认') {
+    const { submitWaterWithAlertCheck } = await import('@/domain/water')
     const { alert } = submitWaterWithAlertCheck(row)
     if (alert) notes.push(`自动生成超标报警 #${alert.id}`)
   }
 
   // 噪声监测提交确认 → 触发噪声报警
   if (props.moduleKey === 'noise' && action === '提交确认') {
+    const { checkNoiseAndAlert } = await import('@/domain/noise')
     const alert = checkNoiseAndAlert(row)
     if (alert) notes.push(`噪声超标，已生成报警 #${alert.id}`)
   }
 
   // 气体分析提交确认 → 触发空气质控报警
   if (props.moduleKey === 'air' && action === '提交确认') {
+    const { checkAirAndAlert } = await import('@/domain/air')
     const alert = checkAirAndAlert(row)
     if (alert) notes.push(`气体超标，已生成报警 #${alert.id}`)
   }
 
   // 标样核查完成 → 核查结果异常报警 + 设备状态更新
   if (props.moduleKey === 'calibration' && action === '完成核查') {
+    const { checkCalibrationAndAlert, updateDeviceOnCalibration } = await import('@/domain/calibration')
     const alert = checkCalibrationAndAlert(row)
     if (alert) notes.push(`核查异常，已生成报警 #${alert.id}`)
     const { message } = updateDeviceOnCalibration(row)
@@ -386,24 +442,28 @@ function applyCrossModuleSideEffect(action: string, row: EntryRow): string {
 
   // 分析报告生成 → 触发审核
   if (props.moduleKey === 'lab' && action === '生成报告') {
-    const audit = createAuditForLabReport(row)
+    const { createAuditForLabReport } = await import('@/domain/lab')
+    const audit = createAuditForLabReport(fresh())
     if (audit) notes.push(`已生成审核任务 #${audit.id}`)
   }
 
   // 监测月报提交 → 触发审核
   if (props.moduleKey === 'monthly' && action === '提交月报') {
-    const audit = createAuditOnMonthlyConfirm(row)
+    const { createAuditOnMonthlyConfirm } = await import('@/domain/monthly')
+    const audit = createAuditOnMonthlyConfirm(fresh())
     if (audit) notes.push(`已生成审核任务 #${audit.id}`)
   }
 
   // 超标报警确认 → 生成班次交班
   if (props.moduleKey === 'alert' && action === '发出报警') {
-    const todo = createHandoverOnAlertConfirm(row)
+    const { createHandoverOnAlertConfirm } = await import('@/domain/alert')
+    const todo = createHandoverOnAlertConfirm(fresh())
     if (todo) notes.push(`已生成交班待办 #${todo.id}`)
   }
 
   // 样品流转确认 → 生成标样核查建议
   if (props.moduleKey === 'transfer' && action === '提交确认') {
+    const { suggestCalibrationForSample } = await import('@/domain/transfer')
     const sampleCode = String(row['样品编号'] || '')
     const cal = suggestCalibrationForSample(sampleCode)
     if (cal) notes.push(`建议标样核查 #${cal.id}`)
@@ -411,19 +471,24 @@ function applyCrossModuleSideEffect(action: string, row: EntryRow): string {
 
   // 设备确认 → 检测过期生成交班
   if (props.moduleKey === 'device' && action === '提交确认') {
+    const { createHandoverTodoForOverdueDevice } = await import('@/domain/device')
     createHandoverTodoForOverdueDevice(row)
     const overdue = new Date(String(row['下次维护'] || '')).getTime() < Date.now()
     if (overdue) notes.push(`设备已过期，自动生成交班待办`)
   }
 
-  // 审核不通过 → 撤回关联记录
+  // 审核结论确认 → 回写月报台账；审核不通过 → 撤回关联记录
   if (props.moduleKey === 'audit' && action === '提交审核') {
+    const { rejectAuditAndRevert, writeBackAuditConclusionToMonthly } = await import('@/domain/audit')
+    const writeBack = writeBackAuditConclusionToMonthly(row)
+    if (writeBack.applied) notes.push(writeBack.message)
     const { revertCount } = rejectAuditAndRevert(row)
     if (revertCount > 0) notes.push(`审核不通过，已撤回 ${revertCount} 条关联记录`)
   }
 
   // 班次交班确认 → 生成巡检提醒
   if (props.moduleKey === 'handover' && action === '确认交班') {
+    const { generateHandoverPatrolReminder } = await import('@/domain/handover')
     const { message } = generateHandoverPatrolReminder(row)
     notes.push(message)
   }
@@ -440,14 +505,15 @@ async function reload() {
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
-    if (showCrossPanel.value) buildCrossPanelData()
+    if (showCrossPanel.value) void buildCrossPanelData()
+    void refreshOfficialNote()
   } catch (error) {
     if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }
 }
 
 watch(showCrossPanel, (val) => {
-  if (val) buildCrossPanelData()
+  if (val) void buildCrossPanelData()
 })
 
 onMounted(reload)
